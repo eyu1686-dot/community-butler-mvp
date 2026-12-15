@@ -16,6 +16,7 @@ async function ensure(db){await db.prepare(`CREATE TABLE IF NOT EXISTS codes(cod
 await db.prepare(`CREATE TABLE IF NOT EXISTS attempts(ip TEXT,ts INTEGER)`).run();
  await db.prepare(`CREATE TABLE IF NOT EXISTS orders(order_id TEXT PRIMARY KEY,code_hash TEXT,created_at TEXT)`).run();
  await db.prepare(`CREATE TABLE IF NOT EXISTS gen_batches(batch_id TEXT PRIMARY KEY,total INTEGER,done INTEGER)`).run();
+ try{await db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_code ON orders(code_hash)').run();}catch(e){}
  for(const c of ['code_enc TEXT','last_rebind TEXT']){try{await db.prepare('ALTER TABLE codes ADD COLUMN '+c).run();}catch(e){}}}
 async function rateLimited(db,ip){const now=Math.floor(Date.now()/1000);await db.prepare('DELETE FROM attempts WHERE ts<?').bind(now-600).run();
 const r=await db.prepare('SELECT COUNT(*) c FROM attempts WHERE ip=? AND ts>?').bind(ip,now-600).first();return r.c>=20;}
@@ -83,21 +84,33 @@ export default{async fetch(req,env){
        const code=row?await decCode(env,row.code_enc):null;
        if(!code)return json({ok:false,error:'库存解密失败，请检查加密密钥'},500);
        return json({ok:true,code,order_id,reused:true});}
-     const row=await db.prepare("SELECT code_hash,code_enc FROM codes WHERE status='unused' AND shipped=0 ORDER BY created_at ASC LIMIT 1").first();
+     for(let attempt=0;attempt<40;attempt++){
+     if(attempt)await new Promise(r=>setTimeout(r,Math.random()*80));
+     const row=await db.prepare("SELECT code_hash,code_enc FROM codes WHERE status='unused' AND shipped=0 ORDER BY created_at ASC,code_hash ASC LIMIT 1").first();
      if(!row)return json({ok:false,error:'没有未发货库存，先生成激活码'},404);
      const code=await decCode(env,row.code_enc);
      if(!code)return json({ok:false,error:'库存解密失败，未扣除库存，请检查加密密钥'},500);
      try{
-       // D1 batch 是事务：扣库存和写订单同时成功或同时回滚
-       const stmts=[db.prepare("UPDATE codes SET shipped=1 WHERE code_hash=? AND shipped=0 AND status='unused'").bind(row.code_hash),
-         db.prepare('INSERT INTO orders(order_id,code_hash,created_at) VALUES(?,?,?)').bind(order_id,row.code_hash,new Date().toISOString())];
+       // 两步都带条件且同事务：订单只在码未发货时写入，库存只在订单已写入时扣除；code_hash唯一约束兜底
+       const stmts=[
+         db.prepare("INSERT INTO orders(order_id,code_hash,created_at) SELECT ?,code_hash,? FROM codes WHERE code_hash=? AND shipped=0 AND status='unused'").bind(order_id,new Date().toISOString(),row.code_hash),
+         db.prepare("UPDATE codes SET shipped=1 WHERE code_hash=? AND shipped=0 AND EXISTS(SELECT 1 FROM orders WHERE order_id=? AND code_hash=?)").bind(row.code_hash,order_id,row.code_hash)];
        const results=db.batch?await db.batch(stmts):[await stmts[0].run(),await stmts[1].run()];
-       if(!results[0].meta||results[0].meta.changes===0)throw new Error('conflict');
-     }catch(e){const again=await db.prepare('SELECT code_hash FROM orders WHERE order_id=?').bind(order_id).first();
+       if(results[0].meta&&results[0].meta.changes>0&&results[1].meta&&results[1].meta.changes>0)
+         return json({ok:true,code,order_id});
+       // 抢占失败：检查是否同订单已成功，否则换下一个可用码重试
+       const again=await db.prepare('SELECT code_hash FROM orders WHERE order_id=?').bind(order_id).first();
        if(again){const rr=await db.prepare('SELECT code_enc FROM codes WHERE code_hash=?').bind(again.code_hash).first();
          return json({ok:true,code:await decCode(env,rr.code_enc),order_id,reused:true});}
-       return json({ok:false,error:'分配冲突，请重试'},409);}
-     return json({ok:true,code,order_id});}
+     }catch(e){
+       const again=await db.prepare('SELECT code_hash FROM orders WHERE order_id=?').bind(order_id).first();
+       if(again){const rr=await db.prepare('SELECT code_enc FROM codes WHERE code_hash=?').bind(again.code_hash).first();
+         return json({ok:true,code:await decCode(env,rr.code_enc),order_id,reused:true});}
+       // 唯一约束冲突说明码被别的订单抢走，继续分配其他码
+     }
+   }
+   return json({ok:false,error:'分配冲突，请重试'},409);
+   return json({ok:true,code,order_id});}
    if(url.pathname==='/api/admin/list'){
      const q=url.searchParams.get('q')||'',st=url.searchParams.get('status')||'';
      let sql='SELECT code_hint,status,created_at,activated_at,shipped,code_enc FROM codes WHERE 1=1';const binds=[];
