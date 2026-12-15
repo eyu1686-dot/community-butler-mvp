@@ -1,0 +1,9 @@
+name = "english-reader"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+[assets]
+directory = "./public"
+[[d1_databases]]
+binding = "DB"
+database_name = "english-reader-db"
+database_id = "REPLACE_AFTER_CREATE"
