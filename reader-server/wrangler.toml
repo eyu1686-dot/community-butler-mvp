@@ -6,4 +6,4 @@ directory = "./public"
 [[d1_databases]]
 binding = "DB"
 database_name = "english-reader-db"
-database_id = "REPLACE_AFTER_CREATE"
+database_id = "34cefa5a-a73a-426d-8c50-f81c5cee1143"
