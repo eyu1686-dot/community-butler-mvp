@@ -87,13 +87,16 @@ export default{async fetch(req,env){
      if(!row)return json({ok:false,error:'没有未发货库存，先生成激活码'},404);
      const code=await decCode(env,row.code_enc);
      if(!code)return json({ok:false,error:'库存解密失败，未扣除库存，请检查加密密钥'},500);
-     const r=await db.prepare("UPDATE codes SET shipped=1 WHERE code_hash=? AND shipped=0 AND status='unused'").bind(row.code_hash).run();
-     if(!r.meta||r.meta.changes===0)return json({ok:false,error:'分配冲突，请重试'},409);
-     try{await db.prepare('INSERT INTO orders(order_id,code_hash,created_at) VALUES(?,?,?)').bind(order_id,row.code_hash,new Date().toISOString()).run();}
-     catch(e){const again=await db.prepare('SELECT code_hash FROM orders WHERE order_id=?').bind(order_id).first();
-       if(again&&again.code_hash!==row.code_hash){await db.prepare('UPDATE codes SET shipped=0 WHERE code_hash=?').bind(row.code_hash).run();
-         const rr=await db.prepare('SELECT code_enc FROM codes WHERE code_hash=?').bind(again.code_hash).first();
-         return json({ok:true,code:await decCode(env,rr.code_enc),order_id,reused:true});}}
+     try{
+       // D1 batch 是事务：扣库存和写订单同时成功或同时回滚
+       const stmts=[db.prepare("UPDATE codes SET shipped=1 WHERE code_hash=? AND shipped=0 AND status='unused'").bind(row.code_hash),
+         db.prepare('INSERT INTO orders(order_id,code_hash,created_at) VALUES(?,?,?)').bind(order_id,row.code_hash,new Date().toISOString())];
+       const results=db.batch?await db.batch(stmts):[await stmts[0].run(),await stmts[1].run()];
+       if(!results[0].meta||results[0].meta.changes===0)throw new Error('conflict');
+     }catch(e){const again=await db.prepare('SELECT code_hash FROM orders WHERE order_id=?').bind(order_id).first();
+       if(again){const rr=await db.prepare('SELECT code_enc FROM codes WHERE code_hash=?').bind(again.code_hash).first();
+         return json({ok:true,code:await decCode(env,rr.code_enc),order_id,reused:true});}
+       return json({ok:false,error:'分配冲突，请重试'},409);}
      return json({ok:true,code,order_id});}
    if(url.pathname==='/api/admin/list'){
      const q=url.searchParams.get('q')||'',st=url.searchParams.get('status')||'';
@@ -101,7 +104,10 @@ export default{async fetch(req,env){
      if(st){sql+=' AND status=?';binds.push(st);} if(q){sql+=' AND code_hint LIKE ?';binds.push('%'+q+'%');}
      sql+=' ORDER BY created_at DESC LIMIT 500';
      const rows=await db.prepare(sql).bind(...binds).all();
-     const stats=await db.prepare("SELECT status,COUNT(*) c FROM codes GROUP BY status").all();
+     const stats=await db.prepare(`SELECT CASE WHEN status='unused' AND shipped=0 THEN '可销售库存（未发货未激活）'
+       WHEN status='unused' AND shipped=1 THEN '已发货未激活'
+       WHEN status='active' THEN '已激活' WHEN status='disabled' THEN '已停用'
+       WHEN status='unbound' THEN '已解绑' ELSE status END status,COUNT(*) c FROM codes GROUP BY 1`).all();
      const outRows=[];for(const r of rows.results){outRows.push({...r,code:r.status==='unused'?await decCode(env,r.code_enc):undefined});delete outRows[outRows.length-1].code_enc;}
      return json({ok:true,rows:outRows,stats:stats.results});}
    if(url.pathname==='/api/admin/action'&&req.method==='POST'){
@@ -117,16 +123,24 @@ export default{async fetch(req,env){
      return json({ok:!!r.meta&&r.meta.changes>0});}
    if(url.pathname==='/api/admin/backup'){
      const rows=await db.prepare('SELECT * FROM codes').all();
-     return json({ok:true,exported_at:new Date().toISOString(),rows:rows.results});}
+     const orders=await db.prepare('SELECT * FROM orders').all();
+     const batches=await db.prepare('SELECT * FROM gen_batches').all();
+     return json({ok:true,exported_at:new Date().toISOString(),rows:rows.results,orders:orders.results,gen_batches:batches.results});}
    if(url.pathname==='/api/admin/restore'&&req.method==='POST'){
-     const {rows}=await req.json().catch(()=>({}));if(!Array.isArray(rows))return json({ok:false,error:'备份文件不对'},400);
+     const {rows,orders,gen_batches}=await req.json().catch(()=>({}));if(!Array.isArray(rows))return json({ok:false,error:'备份文件不对'},400);
      let restored=0;
      for(let base=0;base<rows.length;base+=20){const stmts=[];
        for(const r of rows.slice(base,base+20)){if(!r.code_hash)continue;restored++;
          stmts.push(db.prepare('INSERT OR REPLACE INTO codes(code_hash,code_hint,status,device_hash,created_at,activated_at,shipped,code_enc,last_rebind) VALUES(?,?,?,?,?,?,?,?,?)')
          .bind(r.code_hash,r.code_hint,r.status,r.device_hash,r.created_at,r.activated_at,r.shipped||0,r.code_enc,r.last_rebind));}
        if(db.batch)await db.batch(stmts);else for(const st of stmts)await st.run();}
-     return json({ok:true,restored});}
+     let restoredOrders=0;
+     if(Array.isArray(orders))for(let base=0;base<orders.length;base+=20){const stmts=[];
+       for(const o of orders.slice(base,base+20)){if(!o.order_id||!o.code_hash)continue;restoredOrders++;
+         stmts.push(db.prepare('INSERT OR REPLACE INTO orders(order_id,code_hash,created_at) VALUES(?,?,?)').bind(o.order_id,o.code_hash,o.created_at));}
+       if(stmts.length){if(db.batch)await db.batch(stmts);else for(const st of stmts)await st.run();}}
+     if(Array.isArray(gen_batches))for(const g of gen_batches){if(g.batch_id)await db.prepare('INSERT OR REPLACE INTO gen_batches(batch_id,total,done) VALUES(?,?,?)').bind(g.batch_id,g.total,g.done).run();}
+     return json({ok:true,restored,restored_orders:restoredOrders});}
  }
  if(url.pathname==='/admin')return new Response(ADMIN_HTML,{headers:{'content-type':'text/html;charset=utf-8'}});
  return json({ok:false,error:'not found'},404);
@@ -153,6 +167,6 @@ await navigator.clipboard.writeText('英文点读工具链接：'+location.origi
 async function act(a){const r=await api('/api/admin/action',{method:'POST',body:JSON.stringify({code:code.value,action:a})});msg.textContent=r.ok?'操作成功':'没找到这个激活码';load();}
 async function exportCodes(){const r=await api('/api/admin/backup');const b=new Blob([JSON.stringify(r,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='codes-backup.json';a.click();}
 async function restoreCodes(){const f=restoreFile.files[0];if(!f)return alert('先选备份文件');const data=JSON.parse(await f.text());
-const r=await api('/api/admin/restore',{method:'POST',body:JSON.stringify({rows:data.rows})});alert(r.ok?('已恢复 '+r.restored+' 条'):r.error);load();}
+const r=await api('/api/admin/restore',{method:'POST',body:JSON.stringify(data)});alert(r.ok?('已恢复 '+r.restored+' 条'):r.error);load();}
 if(T)show();
 </script></body></html>`;
