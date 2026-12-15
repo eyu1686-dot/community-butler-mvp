@@ -14,6 +14,8 @@ function rand(n){const a=new Uint8Array(n);crypto.getRandomValues(a);return [...
 function json(o,st=200){return new Response(JSON.stringify(o),{status:st,headers:{'content-type':'application/json','cache-control':'no-store'}});}
 async function ensure(db){await db.prepare(`CREATE TABLE IF NOT EXISTS codes(code_hash TEXT PRIMARY KEY,code_hint TEXT,status TEXT,device_hash TEXT,created_at TEXT,activated_at TEXT,shipped INTEGER DEFAULT 0,code_enc TEXT,last_rebind TEXT)`).run();
 await db.prepare(`CREATE TABLE IF NOT EXISTS attempts(ip TEXT,ts INTEGER)`).run();
+ await db.prepare(`CREATE TABLE IF NOT EXISTS orders(order_id TEXT PRIMARY KEY,code_hash TEXT,created_at TEXT)`).run();
+ await db.prepare(`CREATE TABLE IF NOT EXISTS gen_batches(batch_id TEXT PRIMARY KEY,total INTEGER,done INTEGER)`).run();
  for(const c of ['code_enc TEXT','last_rebind TEXT']){try{await db.prepare('ALTER TABLE codes ADD COLUMN '+c).run();}catch(e){}}}
 async function rateLimited(db,ip){const now=Math.floor(Date.now()/1000);await db.prepare('DELETE FROM attempts WHERE ts<?').bind(now-600).run();
 const r=await db.prepare('SELECT COUNT(*) c FROM attempts WHERE ip=? AND ts>?').bind(ip,now-600).first();return r.c>=20;}
@@ -62,22 +64,37 @@ export default{async fetch(req,env){
  if(url.pathname.startsWith('/api/admin/')){
    if(!await isAdmin(req,env))return json({ok:false,error:'请先登录'},401);
    if(url.pathname==='/api/admin/generate'&&req.method==='POST'){
-     const {count}=await req.json().catch(()=>({}));const n=Math.min(Math.max(parseInt(count)||0,1),500);const out=[];
-     for(let base=0;base<n;base+=20){const stmts=[];const batch=[];
+     const {count,batch_id}=await req.json().catch(()=>({}));const n=Math.min(Math.max(parseInt(count)||0,1),500);const out=[];
+     let startAt=0;
+     if(batch_id){const prev=await db.prepare('SELECT * FROM gen_batches WHERE batch_id=?').bind(batch_id).first();
+       if(prev)startAt=prev.done;else await db.prepare('INSERT INTO gen_batches(batch_id,total,done) VALUES(?,?,0)').bind(batch_id,n).run();}
+     for(let base=startAt;base<n;base+=20){const stmts=[];const batch=[];
        for(let i=0;i<Math.min(20,n-base);i++){const code='DD-'+rand(8)+'-'+rand(4);batch.push(code);
          stmts.push(db.prepare("INSERT INTO codes(code_hash,code_hint,status,created_at,code_enc) VALUES(?,?,'unused',?,?)").bind(await sha256(code),code.slice(0,7)+'…'+code.slice(-4),new Date().toISOString(),await encCode(env,code)));}
        if(db.batch)await db.batch(stmts);else for(const st of stmts)await st.run();
-       out.push(...batch);}
+       out.push(...batch);
+       if(batch_id)await db.prepare('UPDATE gen_batches SET done=? WHERE batch_id=?').bind(base+batch.length,batch_id).run();}
      return json({ok:true,codes:out});}
    if(url.pathname==='/api/admin/ship'&&req.method==='POST'){
-     // 自动分配最旧的未使用未发货码，原子标记已发货，防重复发货
+     const {order_id}=await req.json().catch(()=>({}));
+     if(!order_id)return json({ok:false,error:'请输入订单编号'},400);
+     const exist=await db.prepare('SELECT code_hash FROM orders WHERE order_id=?').bind(order_id).first();
+     if(exist){const row=await db.prepare('SELECT code_enc FROM codes WHERE code_hash=?').bind(exist.code_hash).first();
+       const code=row?await decCode(env,row.code_enc):null;
+       if(!code)return json({ok:false,error:'库存解密失败，请检查加密密钥'},500);
+       return json({ok:true,code,order_id,reused:true});}
      const row=await db.prepare("SELECT code_hash,code_enc FROM codes WHERE status='unused' AND shipped=0 ORDER BY created_at ASC LIMIT 1").first();
      if(!row)return json({ok:false,error:'没有未发货库存，先生成激活码'},404);
+     const code=await decCode(env,row.code_enc);
+     if(!code)return json({ok:false,error:'库存解密失败，未扣除库存，请检查加密密钥'},500);
      const r=await db.prepare("UPDATE codes SET shipped=1 WHERE code_hash=? AND shipped=0 AND status='unused'").bind(row.code_hash).run();
      if(!r.meta||r.meta.changes===0)return json({ok:false,error:'分配冲突，请重试'},409);
-     const code=await decCode(env,row.code_enc);
-     if(!code)return json({ok:false,error:'库存解密失败，请检查加密密钥'},500);
-     return json({ok:true,code});}
+     try{await db.prepare('INSERT INTO orders(order_id,code_hash,created_at) VALUES(?,?,?)').bind(order_id,row.code_hash,new Date().toISOString()).run();}
+     catch(e){const again=await db.prepare('SELECT code_hash FROM orders WHERE order_id=?').bind(order_id).first();
+       if(again&&again.code_hash!==row.code_hash){await db.prepare('UPDATE codes SET shipped=0 WHERE code_hash=?').bind(row.code_hash).run();
+         const rr=await db.prepare('SELECT code_enc FROM codes WHERE code_hash=?').bind(again.code_hash).first();
+         return json({ok:true,code:await decCode(env,rr.code_enc),order_id,reused:true});}}
+     return json({ok:true,code,order_id});}
    if(url.pathname==='/api/admin/list'){
      const q=url.searchParams.get('q')||'',st=url.searchParams.get('status')||'';
      let sql='SELECT code_hint,status,created_at,activated_at,shipped,code_enc FROM codes WHERE 1=1';const binds=[];
@@ -116,22 +133,22 @@ export default{async fetch(req,env){
 }};
 const ADMIN_HTML=`<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>点读工具管理后台</title>
 <style>body{font-family:-apple-system,sans-serif;margin:16px;background:#f6f4ee;color:#222}input,button,select{font-size:17px;padding:12px;border-radius:10px;border:1px solid #ccc;width:100%;box-sizing:border-box;margin:6px 0}button{background:#14532d;color:#fff;border:0}.card{background:#fff;border-radius:14px;padding:14px;margin:12px 0}pre{white-space:pre-wrap;word-break:break-all}</style></head><body>
-<h2>点读工具管理后台</h2><div id="login" class="card"><input id="pw" type="password" placeholder="管理员密码"><button onclick="login()">登录</button></div>
+<h2>点读工具管理后台</h2><div id="loginCard" class="card"><input id="pw" type="password" placeholder="管理员密码"><button onclick="login()">登录</button></div>
 <div id="main" style="display:none">
 <div class="card"><b>库存</b><pre id="stats"></pre><button onclick="load()">刷新</button></div>
-<div class="card"><b>生成激活码</b><input id="count" type="number" value="20"><button onclick="gen()">一键生成</button><pre id="newcodes"></pre><button onclick="copyShip()">一键复制发货内容（第一个新码）</button></div>
-<div class="card"><b>查看/搜索</b><select id="st"><option value="">全部</option><option value="unused">未使用</option><option value="active">已激活</option><option value="disabled">已停用</option><option value="unbound">已解绑</option></select><input id="q" placeholder="搜索激活码片段"><button onclick="load()">查询</button><pre id="list"></pre><button onclick="exportCodes()">导出完整备份</button><input type="file" id="restoreFile" accept=".json"><button onclick="restoreCodes()">从备份恢复</button></div>
+<div class="card"><b>生成激活码</b><input id="count" type="number" value="20"><button onclick="gen()">一键生成</button><pre id="newcodes"></pre><input id="orderId" placeholder="订单编号（闲鱼订单号）"><button onclick="copyShip()">按订单发货并复制（重复点不重复扣码）</button></div>
+<div class="card"><b>查看/搜索</b><select id="st"><option value="">全部</option><option value="unused">未使用</option><option value="active">已激活</option><option value="disabled">已停用</option><option value="unbound">已解绑</option></select><input id="q" placeholder="搜索激活码片段"><button onclick="load()">查询</button><div id="list"></div><button onclick="exportCodes()">导出完整备份</button><input type="file" id="restoreFile" accept=".json"><button onclick="restoreCodes()">从备份恢复</button></div>
 <div class="card"><b>停用/恢复/解绑</b><input id="code" placeholder="输入完整激活码"><button onclick="act('unbind')">解绑（客户换手机）</button><button onclick="act('disable')">停用</button><button onclick="act('restore')">恢复</button><pre id="msg"></pre></div>
 </div><script>
 let T=localStorage.getItem('admintoken')||'';let lastCodes=[];
 async function api(p,o={}){o.headers={...(o.headers||{}),authorization:'Bearer '+T,'content-type':'application/json'};const r=await fetch(p,o);return r.json();}
 async function login(){const r=await fetch('/api/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:pw.value})}).then(r=>r.json());if(r.ok){T=r.token;localStorage.setItem('admintoken',T);show();}else alert(r.error);}
-function show(){login.style.display='none';main.style.display='block';load();}
+function show(){document.getElementById('loginCard').style.display='none';main.style.display='block';load();}
 async function load(){const r=await api('/api/admin/list?status='+st.value+'&q='+encodeURIComponent(q.value));if(!r.ok){alert(r.error);return;}
 stats.textContent=r.stats.map(s=>s.status+': '+s.c).join('\\n')||'暂无';
 list.textContent=r.rows.map(x=>x.code_hint+'  '+x.status+'  '+(x.activated_at||'')+(x.shipped?'  已发货':'')).join('\\n');}
-async function gen(){const r=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+count.value})});lastCodes=r.codes||[];newcodes.textContent=lastCodes.join('\\n');load();}
-async function copyShip(){const r=await api('/api/admin/ship',{method:'POST',body:'{}'});if(!r.ok)return alert(r.error);const c=r.code;
+async function gen(){const r=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+count.value,batch_id:Date.now()+'-'+Math.random().toString(36).slice(2)})});lastCodes=r.codes||[];newcodes.textContent=lastCodes.join('\\n');load();}
+async function copyShip(){if(!orderId.value)return alert('先填订单编号');const r=await api('/api/admin/ship',{method:'POST',body:JSON.stringify({order_id:orderId.value})});if(!r.ok)return alert(r.error);const c=r.code;
 await navigator.clipboard.writeText('英文点读工具链接：'+location.origin+'/reader.html\\n你的激活码：'+c+'\\n用手机自带浏览器打开链接，输入激活码就能导入自己的英文书。');alert('已复制发货内容');}
 async function act(a){const r=await api('/api/admin/action',{method:'POST',body:JSON.stringify({code:code.value,action:a})});msg.textContent=r.ok?'操作成功':'没找到这个激活码';load();}
 async function exportCodes(){const r=await api('/api/admin/backup');const b=new Blob([JSON.stringify(r,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='codes-backup.json';a.click();}
